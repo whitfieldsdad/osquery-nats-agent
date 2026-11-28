@@ -47,7 +47,7 @@ func (w *GzipJSONLWriter) Path() string {
 
 // Write appends v as a single JSON line and returns the path of the file it was written to.
 func (w *GzipJSONLWriter) Write(v any) (string, error) {
-	member, err := encodeGzipJSONLRecord(v)
+	member, err := encodeGzipJSONLRecords([]any{v})
 	if err != nil {
 		return "", err
 	}
@@ -68,16 +68,21 @@ func (w *GzipJSONLWriter) writeMember(f *os.File, member []byte) (string, error)
 	return w.path, nil
 }
 
-// encodeGzipJSONLRecord encodes v as a JSON line compressed into a complete gzip member.
-// Compressing into memory first means a failure can't leave a half-written member in a file.
-func encodeGzipJSONLRecord(v any) ([]byte, error) {
-	line, err := json.Marshal(v)
-	if err != nil {
-		return nil, fmt.Errorf("encode record: %w", err)
+// encodeGzipJSONLRecords encodes records as JSON lines compressed into a single complete
+// gzip member. Compressing into memory first means a failure can't leave a half-written
+// member (or only some of the records) in a file.
+func encodeGzipJSONLRecords(records []any) ([]byte, error) {
+	var lines []byte
+	for _, v := range records {
+		line, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("encode record: %w", err)
+		}
+		lines = append(append(lines, line...), '\n')
 	}
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write(append(line, '\n')); err != nil {
+	if _, err := zw.Write(lines); err != nil {
 		return nil, fmt.Errorf("compress record: %w", err)
 	}
 	if err := zw.Close(); err != nil {
@@ -142,15 +147,17 @@ func OpenGzipJSONLs(pathAts ...func(time.Time) (string, error)) (GzipJSONLWriter
 	return ws, nil
 }
 
-// Write appends v as a single JSON line to the current file of every writer, compressing it
-// only once, and returns the paths of the files it was written to. If two writers' current
-// files have the same path, the record is written to it once. A failure to write to one
-// file does not stop the record being written to the others; the errors are joined.
-func (ws GzipJSONLWriters) Write(v any) (paths []string, _ error) {
-	if len(ws) == 0 {
+// Write appends records, each as a single JSON line, to the current file of every writer,
+// compressing them only once, and returns the paths of the files they were written to. The
+// records are written together, so a file gets all of them or none. If two writers' current
+// files have the same path, the records are written to it once. A failure to write to one
+// file does not stop the records being written to the others; the errors are joined.
+// Writing no records does nothing.
+func (ws GzipJSONLWriters) Write(records ...any) (paths []string, _ error) {
+	if len(ws) == 0 || len(records) == 0 {
 		return nil, nil
 	}
-	member, err := encodeGzipJSONLRecord(v)
+	member, err := encodeGzipJSONLRecords(records)
 	if err != nil {
 		return nil, err
 	}

@@ -512,7 +512,7 @@ func TestSnapshotQueries(t *testing.T) {
 	// A scheduled query runs once straight away; with ctx already cancelled, it then stops.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	a.runSchedule(ctx, ScheduledQuery{Name: "one", Query: "SELECT 1;", Interval: 60})
+	a.runSchedule(ctx, ScheduledQuery{Name: "one", Query: "SELECT 1;", Interval: 60}, a.out)
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -660,11 +660,11 @@ func TestUndeliveredChangesAreDeliveredAgain(t *testing.T) {
 		},
 	}
 	var b baseline
-	a.runDiff(&b, "", "SELECT pid FROM processes;", a.log)
+	a.runDiff(destination{out: a.out}, &b, "", "SELECT pid FROM processes;", a.log)
 	failWrites = true
-	a.runDiff(&b, "", "SELECT pid FROM processes;", a.log)
+	a.runDiff(destination{out: a.out}, &b, "", "SELECT pid FROM processes;", a.log)
 	failWrites = false
-	a.runDiff(&b, "", "SELECT pid FROM processes;", a.log)
+	a.runDiff(destination{out: a.out}, &b, "", "SELECT pid FROM processes;", a.log)
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -728,3 +728,62 @@ func TestPollSkipsOutputFiles(t *testing.T) {
 	}
 }
 
+func TestScheduledQueryOutputFiles(t *testing.T) {
+	dir := t.TempDir()
+	open := func(name string) (GzipJSONLWriters, string) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		out, err := OpenGzipJSONLs(func(time.Time) (string, error) { return path, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, path
+	}
+	global, globalPath := open("global.jsonl.gz")
+	own, ownPath := open("own.jsonl.gz")
+	a := NewAgent(Config{
+		QueryTimeout: Duration(time.Minute),
+		Snapshot:     true,
+		ScheduledQueries: []ScheduledQuery{
+			{Name: "own", Query: "SELECT 1;", Interval: 60, OutputFiles: []string{ownPath}, OutputFormat: FormatECS},
+			{Name: "global", Query: "SELECT 2;", Interval: 60},
+		},
+	}, "host", global, []GzipJSONLWriters{own, nil}, slog.New(slog.DiscardHandler))
+	a.query = func(context.Context, string) ([]map[string]any, error) {
+		return []map[string]any{{"x": "1"}}, nil
+	}
+
+	// Each scheduled query runs once straight away; with ctx already cancelled, it then stops.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a.runRequest(QueryRequest{Query: "SELECT 3;"})
+	global.Close()
+	own.Close()
+
+	names := func(path string) []string {
+		var got []string
+		for _, line := range readGzipJSONL(t, path) {
+			var r QueryResult
+			if err := json.Unmarshal([]byte(line), &r); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, r.Name+":"+r.Query)
+		}
+		return got
+	}
+	// The query with its own output files writes them in its own format: an ECS document
+	// per row.
+	ownLines := readGzipJSONL(t, ownPath)
+	if len(ownLines) != 1 || !strings.Contains(ownLines[0], `"@timestamp"`) || !strings.Contains(ownLines[0], `"name":"own"`) {
+		t.Errorf("own output file = %q, want one ECS document for query own", ownLines)
+	}
+	if got, want := names(globalPath), []string{"global:SELECT 2;", ":SELECT 3;"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("global output file = %q, want %q", got, want)
+	}
+	if !a.isOutputPath(ownPath) {
+		t.Error("a scheduled query's output file is not treated as an output file")
+	}
+}

@@ -71,22 +71,43 @@ func run(configPath string, log *slog.Logger) error {
 		return fmt.Errorf("invalid input_files in %s: %w", configPath, err)
 	}
 
-	pathAts := make([]func(time.Time) (string, error), 0, len(cfg.OutputFiles))
-	for _, file := range cfg.OutputFiles {
-		tpl, err := internal.NewOutputPathTemplate(file, vars)
-		if err != nil {
-			return err
-		}
-		pathAts = append(pathAts, tpl.PathAt)
-	}
-	out, err := internal.OpenGzipJSONLs(pathAts...)
+	out, err := openOutputFiles(cfg.OutputFiles, vars)
 	if err != nil {
 		return fmt.Errorf("invalid output_files in %s: %w", configPath, err)
 	}
 	defer out.Close()
-	if err := internal.CheckInputOutputOverlap(cfg.InputFiles, out.Paths()); err != nil {
+	outputPaths := out.Paths()
+
+	// Scheduled queries with output files of their own write to those instead.
+	scheduledOut := make([]internal.GzipJSONLWriters, len(cfg.ScheduledQueries))
+	for i, sq := range cfg.ScheduledQueries {
+		if sq.OutputFiles == nil {
+			continue
+		}
+		w, err := openOutputFiles(sq.OutputFiles, vars)
+		if err != nil {
+			return fmt.Errorf("invalid output_files for scheduled query %q in %s: %w", sq.Name, configPath, err)
+		}
+		defer w.Close()
+		scheduledOut[i] = w
+		outputPaths = append(outputPaths, w.Paths()...)
+	}
+	if err := internal.CheckInputOutputOverlap(cfg.InputFiles, outputPaths); err != nil {
 		return fmt.Errorf("invalid input_files in %s: %w", configPath, err)
 	}
 
-	return internal.NewAgent(cfg, hostID, out, log).Run(ctx)
+	return internal.NewAgent(cfg, hostID, out, scheduledOut, log).Run(ctx)
+}
+
+// openOutputFiles opens a writer for each output file template.
+func openOutputFiles(files []string, vars internal.TemplateVars) (internal.GzipJSONLWriters, error) {
+	pathAts := make([]func(time.Time) (string, error), 0, len(files))
+	for _, file := range files {
+		tpl, err := internal.NewOutputPathTemplate(file, vars)
+		if err != nil {
+			return nil, err
+		}
+		pathAts = append(pathAts, tpl.PathAt)
+	}
+	return internal.OpenGzipJSONLs(pathAts...)
 }

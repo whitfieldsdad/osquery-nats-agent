@@ -65,14 +65,15 @@ func CurrentTemplateVars(hostID string) (TemplateVars, error) {
 func (v TemplateVars) values() map[string]any {
 	vars := map[string]any{}
 	for name, value := range map[string]string{
-		"platform":    v.Platform,
-		"hostname":    v.Hostname,
-		"host_id":     v.HostID,
-		"ip_address":  v.IPAddress,
-		"mac_address": v.MACAddress,
-		"date":        v.Date,
-		"time":        v.Time,
-		"clock_time":  v.ClockTime,
+		"os_type":    v.Platform,
+		"platform":   v.Platform, // synonym of os_type
+		"hostname":   v.Hostname,
+		"host_id":    v.HostID,
+		"ip":         v.IPAddress,
+		"mac":        v.MACAddress,
+		"date":       v.Date,
+		"time":       v.Time,
+		"clock_time": v.ClockTime,
 	} {
 		if value != "" {
 			vars[name] = value

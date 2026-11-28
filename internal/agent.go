@@ -2,12 +2,12 @@ package internal
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"container/list"
 	"io"
 	"log/slog"
 	"maps"
@@ -28,7 +28,9 @@ type QueryRequest struct {
 	Platforms []string `json:"platforms"`
 }
 
-// QueryResult is a message written to the output subject and the local results file.
+// QueryResult is the result of one run of a query. It is encoded in the configured output
+// format before being written to the output files and subjects; with the "agent" format,
+// it is written as is.
 type QueryResult struct {
 	Host Host `json:"host"`
 	// Date and Time are when the query finished, in UTC: the date (YYYY-MM-DD) and the
@@ -49,6 +51,16 @@ type QueryResult struct {
 	// not by this one. A changed row appears in both Removed (old) and Results (new). It is
 	// always empty with Config.Snapshot set.
 	Removed []map[string]any `json:"removed,omitempty"`
+
+	// finished is when the query finished; Date and Time are formatted from it.
+	finished time.Time
+}
+
+// destination is where a query's results go: the output files they are written to and the
+// format they are encoded in (both in the files and on the output subjects).
+type destination struct {
+	out    GzipJSONLWriters
+	format OutputFormat
 }
 
 // errNotQueryRequest is returned by ParseQueryRequest for anything but a JSON object.
@@ -77,9 +89,12 @@ type Agent struct {
 	cfg    Config
 	hostID string
 	out    GzipJSONLWriters
-	nc     *nats.Conn // nil if there are no input or output subjects
-	log    *slog.Logger
-	now    func() time.Time
+	// scheduledOut holds the output files of each of cfg.ScheduledQueries, by index; a nil
+	// entry (or a missing one) means the query writes to out.
+	scheduledOut []GzipJSONLWriters
+	nc           *nats.Conn // nil if there are no input or output subjects
+	log          *slog.Logger
+	now          func() time.Time
 	// query runs a query; nil means ExecuteQuery (osqueryi).
 	query func(ctx context.Context, query string) ([]map[string]any, error)
 
@@ -108,8 +123,19 @@ type baseline struct {
 	rows []map[string]any
 }
 
-func NewAgent(cfg Config, hostID string, out GzipJSONLWriters, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, hostID: hostID, out: out, log: log, now: time.Now}
+// NewAgent returns an agent that writes results to out, except for those of scheduled
+// queries with output files of their own: scheduledOut[i] holds those of
+// cfg.ScheduledQueries[i], or is nil if it has none.
+func NewAgent(cfg Config, hostID string, out GzipJSONLWriters, scheduledOut []GzipJSONLWriters, log *slog.Logger) *Agent {
+	return &Agent{cfg: cfg, hostID: hostID, out: out, scheduledOut: scheduledOut, log: log, now: time.Now}
+}
+
+// outputFor returns the output files of the i'th scheduled query.
+func (a *Agent) outputFor(i int) GzipJSONLWriters {
+	if i < len(a.scheduledOut) && a.scheduledOut[i] != nil {
+		return a.scheduledOut[i]
+	}
+	return a.out
 }
 
 // Run processes queries until ctx is cancelled: those received on the input subjects, the
@@ -119,6 +145,9 @@ func NewAgent(cfg Config, hostID string, out GzipJSONLWriters, log *slog.Logger)
 // are already running finish and their results are delivered before the connection closes.
 func (a *Agent) Run(ctx context.Context) error {
 	a.rememberOutputPaths(a.out.Paths())
+	for _, out := range a.scheduledOut {
+		a.rememberOutputPaths(out.Paths())
+	}
 	var closed chan struct{}
 	if len(a.cfg.InputSubjects) > 0 || len(a.cfg.OutputSubjects) > 0 {
 		closed = make(chan struct{})
@@ -147,16 +176,18 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.pollInputFiles(ctx)
 		}()
 	}
-	for _, sq := range a.cfg.ScheduledQueries {
+	for i, sq := range a.cfg.ScheduledQueries {
 		if !matchesPlatform(sq.Platforms, Platform()) {
 			a.log.Info("not scheduling query for other platforms", "name", sq.Name, "platforms", sq.Platforms)
 			continue
 		}
-		a.log.Info("scheduling query", "name", sq.Name, "interval", time.Duration(sq.Interval)*time.Second)
+		out := a.outputFor(i)
+		a.log.Info("scheduling query", "name", sq.Name, "interval", time.Duration(sq.Interval)*time.Second,
+			"output_files", out.Paths())
 		schedules.Add(1)
 		go func() {
 			defer schedules.Done()
-			a.runSchedule(ctx, sq)
+			a.runSchedule(ctx, sq, out)
 		}()
 	}
 
@@ -505,11 +536,17 @@ func (a *Agent) runRequest(req QueryRequest, source ...any) bool {
 	}
 	log := a.log.With(append(source, "query", req.Query)...)
 	if a.cfg.Snapshot {
-		a.runSnapshot("", req.Query, log)
+		a.runSnapshot(a.defaultDestination(), "", req.Query, log)
 	} else {
-		a.runDiff(a.baselineFor(req.Query), "", req.Query, log)
+		a.runDiff(a.defaultDestination(), a.baselineFor(req.Query), "", req.Query, log)
 	}
 	return true
+}
+
+// defaultDestination is where the results of queries received over NATS or read from input
+// files go.
+func (a *Agent) defaultDestination() destination {
+	return destination{out: a.out, format: a.cfg.OutputFormat}
 }
 
 // baselineFor returns the baseline of a query received over NATS or read from an input
@@ -563,20 +600,22 @@ func (a *Agent) isOutputPath(path string) bool {
 	return a.outputPaths[abs]
 }
 
-// runSchedule runs sq immediately and then every sq.Interval seconds until ctx is cancelled.
+// runSchedule runs sq immediately and then every sq.Interval seconds until ctx is cancelled,
+// writing its results to out in sq.OutputFormat.
 // Runs never overlap: if a run takes longer than the interval, the next one starts as soon
 // as it finishes.
-func (a *Agent) runSchedule(ctx context.Context, sq ScheduledQuery) {
+func (a *Agent) runSchedule(ctx context.Context, sq ScheduledQuery, out GzipJSONLWriters) {
 	log := a.log.With("name", sq.Name, "query", sq.Query)
+	dst := destination{out: out, format: sq.OutputFormat}
 	ticker := time.NewTicker(time.Duration(sq.Interval) * time.Second)
 	defer ticker.Stop()
 
 	var b baseline
 	for {
 		if a.cfg.Snapshot {
-			a.runSnapshot(sq.Name, sq.Query, log)
+			a.runSnapshot(dst, sq.Name, sq.Query, log)
 		} else {
-			a.runDiff(&b, sq.Name, sq.Query, log)
+			a.runDiff(dst, &b, sq.Name, sq.Query, log)
 		}
 
 		select {
@@ -592,8 +631,8 @@ func (a *Agent) runSchedule(ctx context.Context, sq ScheduledQuery) {
 // which no rows changed delivers nothing. A failed run delivers an error result and leaves
 // the baseline as it was. So does a run whose result could not be delivered in full, so
 // that its changes are delivered again, with any later ones, by the next run: results are
-// delivered at least once. name is the scheduled query's name, if any.
-func (a *Agent) runDiff(b *baseline, name, query string, log *slog.Logger) {
+// delivered at least once. name is the scheduled query's name, if any. Results go to dst.
+func (a *Agent) runDiff(dst destination, b *baseline, name, query string, log *slog.Logger) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -601,7 +640,7 @@ func (a *Agent) runDiff(b *baseline, name, query string, log *slog.Logger) {
 	rows, err := a.execute(query)
 	if err != nil {
 		log.Warn("query failed", "error", err, "duration", time.Since(start))
-		a.deliver(a.newResult(name, query, nil, err))
+		a.deliver(dst, a.newResult(name, query, nil, err))
 		return
 	}
 	added, removed := diffRows(b.rows, rows)
@@ -620,7 +659,7 @@ func (a *Agent) runDiff(b *baseline, name, query string, log *slog.Logger) {
 	}
 	result := a.newResult(name, query, added, nil)
 	result.Removed = removed
-	if !a.deliver(result) {
+	if !a.deliver(dst, result) {
 		log.Warn("result was not fully delivered; its changes will be delivered again by the next run")
 		return
 	}
@@ -630,20 +669,20 @@ func (a *Agent) runDiff(b *baseline, name, query string, log *slog.Logger) {
 // runSnapshot runs query and delivers every row it returned, even when there are none, so
 // that each result is complete on its own. A failed run delivers an error result. A result
 // that could not be delivered in full is not retried, as the next run delivers a newer
-// snapshot. name is the scheduled query's name, if any.
-func (a *Agent) runSnapshot(name, query string, log *slog.Logger) {
+// snapshot. name is the scheduled query's name, if any. Results go to dst.
+func (a *Agent) runSnapshot(dst destination, name, query string, log *slog.Logger) {
 	start := time.Now()
 	rows, err := a.execute(query)
 	if err != nil {
 		log.Warn("query failed", "error", err, "duration", time.Since(start))
-		a.deliver(a.newResult(name, query, nil, err))
+		a.deliver(dst, a.newResult(name, query, nil, err))
 		return
 	}
 	if rows == nil {
 		rows = []map[string]any{} // encode as [], not null
 	}
 	log.Info("query succeeded", "rows", len(rows), "duration", time.Since(start))
-	if !a.deliver(a.newResult(name, query, rows, nil)) {
+	if !a.deliver(dst, a.newResult(name, query, rows, nil)) {
 		log.Warn("result was not fully delivered")
 	}
 }
@@ -677,12 +716,13 @@ func (a *Agent) execute(query string) ([]map[string]any, error) {
 func (a *Agent) newResult(name, query string, rows []map[string]any, err error) QueryResult {
 	now := a.now().UTC()
 	result := QueryResult{
-		Host:    CurrentHost(a.hostID),
-		Date:    now.Format(DateFormat),
-		Time:    now.Format(TimeFormat),
-		Name:    name,
-		Query:   query,
-		Results: rows,
+		Host:     CurrentHost(a.hostID),
+		finished: now,
+		Date:     now.Format(DateFormat),
+		Time:     now.Format(TimeFormat),
+		Name:     name,
+		Query:    query,
+		Results:  rows,
 	}
 	if err != nil {
 		result.Error = ptr(err.Error())
@@ -691,27 +731,27 @@ func (a *Agent) newResult(name, query string, rows []map[string]any, err error) 
 	return result
 }
 
-// deliver appends result to the output files and publishes it to the output subjects,
-// reporting whether every one of them received it.
-func (a *Agent) deliver(result QueryResult) bool {
+// deliver appends result to dst's output files and publishes it to the output subjects, in
+// dst's format, reporting whether every one of them received it.
+func (a *Agent) deliver(dst destination, result QueryResult) bool {
 	// The local files always get the full result, even if it is too big to publish.
-	paths, err := a.out.Write(result)
+	paths, err := dst.out.Write(EncodeRecords(result, dst.format, a.cfg.Snapshot)...)
 	a.rememberOutputPaths(paths)
 	ok := err == nil
 	if err != nil {
 		a.log.Error("failed to write result to file", "query", result.Query, "error", err)
 	}
-	return a.publish(result, paths) && ok
+	return a.publish(dst.format, result, paths) && ok
 }
 
 // publish sends result to every output subject, if there are any, reporting whether it was
 // published everywhere. A result larger than the server's max payload is split across
 // several messages (see encodeForNATS).
-func (a *Agent) publish(result QueryResult, paths []string) bool {
+func (a *Agent) publish(format OutputFormat, result QueryResult, paths []string) bool {
 	if a.nc == nil || len(a.cfg.OutputSubjects) == 0 {
 		return true
 	}
-	msgs, dropped, err := encodeForNATS(result, paths, a.nc.MaxPayload())
+	msgs, dropped, err := encodeForNATSAs(result, paths, a.nc.MaxPayload(), format, a.cfg.Snapshot)
 	if err != nil {
 		a.log.Error("failed to encode result", "query", result.Query, "error", err)
 		return false
@@ -744,7 +784,12 @@ func (a *Agent) publish(result QueryResult, paths []string) bool {
 // paths, the files the full result was written to, is sent in its place, so consumers
 // still learn that the query ran. dropped is the number of rows dropped.
 func encodeForNATS(result QueryResult, paths []string, limit int64) (msgs [][]byte, dropped int, err error) {
-	data, err := json.Marshal(result)
+	return splitForNATS(result, paths, limit, func(r QueryResult) ([]byte, error) { return json.Marshal(r) })
+}
+
+// splitForNATS is encodeForNATS with each (partial) result encoded by marshal.
+func splitForNATS(result QueryResult, paths []string, limit int64, marshal func(QueryResult) ([]byte, error)) (msgs [][]byte, dropped int, err error) {
+	data, err := marshal(result)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -753,12 +798,9 @@ func encodeForNATS(result QueryResult, paths []string, limit int64) (msgs [][]by
 	}
 	rows := len(result.Results) + len(result.Removed)
 	if rows <= 1 {
-		msg := fmt.Sprintf("result is %d bytes, larger than the NATS max payload of %d bytes", len(data), limit)
-		if len(paths) > 0 {
-			msg += "; full result written to " + strings.Join(paths, ", ") + " on the host"
-		}
+		msg := tooLargeMessage(len(data), limit, paths)
 		result.Results, result.Removed, result.Error = nil, nil, &msg
-		data, err := json.Marshal(result)
+		data, err := marshal(result)
 		return [][]byte{data}, rows, err
 	}
 
@@ -772,7 +814,7 @@ func encodeForNATS(result QueryResult, paths []string, limit int64) (msgs [][]by
 		second.Results, second.Removed = []map[string]any{}, result.Removed[k-len(result.Results):]
 	}
 	for _, half := range []QueryResult{first, second} {
-		m, d, err := encodeForNATS(half, paths, limit)
+		m, d, err := splitForNATS(half, paths, limit, marshal)
 		if err != nil {
 			return nil, 0, err
 		}

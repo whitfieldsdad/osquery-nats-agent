@@ -1,42 +1,48 @@
 # osquery-nats-agent
 
-An agent written in Go that:
+A simple event-driven C2 framework for querying endpoints using osquery and executing arbitrary commands.
 
-- Reads SQL queries from NATS subjects and/or files
-- Executes SQL queries via `osqueryi`; and
-- Writes the results to NATS subjects and/or files
+The framework consists of three components:
+
+- Agent
+- C2 server
+- NATS server
 
 ![Architecture](docs/simple-deployment.png)
 
 ## Features
 
-- Configure the agent with a JSON or YAML file
-- Read SQL queries from NATS subjects and/or files
-- Write query results to NATS subjects and/or files
-- Execute SQL queries on an interval (e.g. every second, minute, or hour)
-- Dynamically partition NATS subject names<sub>2</sub> and input/output file paths using Jinja2 template strings and automatically injected template variables (e.g. to read from and write to one NATS subject per OS type, or one output file per date and IP address)
+## Caveats
 
-<sub>2. Subjects are created by NATS as soon as they're written to.</sub>
+- The agent can be run as any user, but some osquery tables require administrative privileges to access.
+- The project is experimental, under active development, and subject to change significantly at any time.
+- Most of the code was generated using GitHub Copilot, Claude Fable 5.2, and Claude Opus 5.5
 
 ## Design
 
-- Scheduled queries are performed differentially by default - i.e. the previous query results are subtracted from the current query results to determine what's changed. Set `snapshot: true` in the configuration file to return the full resultset of each query instead
+#### Agents
 
-## Caveats
+- Reads requests from NATS subjects and/or files
+- Writes responses to NATS subjects and/or files
+- Can be used to execute SQL queries via `osqueryi`
+- Can be used to execute arbitrary files and commands
+- Can be used to execute serverless functions in response to messages written to NATS subjects or files (e.g. to [identify the technical capabilities of every PE or ELF file executed on the system](#identify-the-technical-capabilities-of-every-pe-or-elf-file-executed-on-the-system) using [`capa`](https://github.com/mandiant/capa) and a customizable [ruleset](https://github.com/mandiant/capa-rules))
 
-- Some osquery tables are only accessible by privileged users.
-- The project is under active development, does not have a stable API, and is subject to change significantly at any time.
+#### C2 servers
+
+- Provides a REST API for executing SQL queries, files, or commands across multiple endpoints
 
 ## Example use cases
 
-| Name | Description |
-|------|-------------|
-| Distributed process monitoring | Track metadata of running processes, including process image metadata (e.g. the MD5, SHA-1, and SHA-256 hash of the file). |
-| Distributed file integrity monitoring | Watch file and/or directories for changes. The level of granularity is configured using user defined SQL queries (i.e. you could include file checksums, MACb timestamps, permissions, etc.). |
+| Use case | Example components | Description |
+|----------|-------------|------------|
+| Distributed process monitoring | Agent, NATS server, C2 server, Elastic Filebeat, ElasticSearch, Kibana | Track when processes start and stop across multiple hosts. |
+| Distributed file integrity monitoring | Agent, NATS server, C2 server, Elastic Filebeat, ElasticSearch, Kibana | Track changes to files across multiple hosts. |
 
 ## Goals
 
-- Simplify the process of performing distributed event tracing across multiple endpoints - particularly in environments without administrative privileges and in ephemeral environments where endpoints may frequently appear and disappear
+- Allow for the real-time, distributed execution of SQL queries, files, and command across multiple endpoints (e.g. to detect when files and commands are executed by polling the `processes` and `file` tables)
+- Simplify the process of development reactive endpoint agents (e.g. agents that continuously scan executed files with `capa` or `yara-x`)
 
 ## Usage
 
@@ -92,3 +98,40 @@ go run ./cmd/agent/main.go -config examples/config/files/processes.yaml -debug
 ```sh
 go run ./cmd/agent/main.go -config examples/config/files/processes.yaml -debug
 ```
+
+## Examples
+
+### Agent examples
+
+### Executing scheduled SQL queries
+
+To list process metadata every second:
+
+```yaml
+output_files:
+  - data/osquery-results.jsonl.gz
+query_timeout: 60s
+scheduled_queries:
+  - query: |
+      SELECT
+          p.pid,
+          p.parent AS ppid,
+          p."name",
+          p."path",
+          p."cmdline" AS command_line,
+          h.md5,
+          h.sha1,
+          h.sha256
+      FROM processes p
+      JOIN "file" f ON p.path = f.path
+      JOIN "hash" h ON f.path = h.path;
+    interval: 1
+```
+
+```sh
+go run ./cmd/agent/main.go -config examples/config/files/processes.yaml -debug
+```
+
+### Automatically identifying the technical capabilities of every PE or ELF file executed on the system
+
+A [serverless function](docs/serverless-functions.md) can be used to automatically scan every PE or ELF file executed on the system using [`capa`](https://github.com/mandiant/capa) and a customizable [ruleset](https://github.com/mandiant/capa-rules).

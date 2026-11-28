@@ -68,6 +68,10 @@ type Config struct {
 	// results by time, e.g. a file per day with {{ date }} or per hour with {{ time[:13] }}.
 	// If omitted, results are written to DefaultOutputFile; an empty list writes no files.
 	OutputFiles []string `json:"output_files"`
+	// OutputFormat is how results are encoded in the output files and on the output
+	// subjects: "raw", "ecs", "agent", "osquery-batch" or "osquery-event" (see OutputFormats).
+	// Scheduled queries can override it. Defaults to DefaultOutputFormat ("raw").
+	OutputFormat OutputFormat `json:"output_format"`
 	// OsqueryiPath is the osqueryi executable (defaults to "osqueryi" on PATH).
 	OsqueryiPath string `json:"osqueryi_path"`
 	// QueryTimeout bounds how long a single osqueryi run may take, e.g. "30s".
@@ -98,13 +102,39 @@ type ScheduledQuery struct {
 	// Name optionally identifies the query; if set, it is included in each of its results
 	// and must be unique.
 	Name string `json:"name,omitempty"`
-	// Query is the osquery SQL to run.
+	// Query is the osquery SQL to run. Set either Query or QueryFile.
 	Query string `json:"query"`
+	// QueryFile is a file holding the osquery SQL to run, relative to the agent's working
+	// directory. It is read when the config is loaded, and Query is set to its contents.
+	QueryFile string `json:"query_file,omitempty"`
 	// Interval is the number of seconds between runs.
 	Interval int `json:"interval"`
 	// Platforms the query should run on ("darwin", "linux", "windows", ...).
 	// An empty list means every platform.
 	Platforms []string `json:"platforms,omitempty"`
+	// OutputFiles are the local gzip-compressed JSONL files this query's results are appended
+	// to, instead of Config.OutputFiles. They are templates, like Config.OutputFiles. If
+	// omitted, the query's results go to Config.OutputFiles; an empty list writes no files.
+	// Either way, results are also published to Config.OutputSubjects.
+	OutputFiles []string `json:"output_files,omitempty"`
+	// OutputFormat overrides Config.OutputFormat for this query's results. Once the config
+	// is loaded, it is always set.
+	OutputFormat OutputFormat `json:"output_format,omitempty"`
+}
+
+// usesGlobalOutputFiles reports whether any query source writes its results to
+// Config.OutputFiles: the input subjects, the input files, or a scheduled query without
+// output files of its own.
+func (cfg Config) usesGlobalOutputFiles() bool {
+	if len(cfg.InputSubjects) > 0 || len(cfg.InputFiles) > 0 {
+		return true
+	}
+	for _, sq := range cfg.ScheduledQueries {
+		if sq.OutputFiles == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadConfig reads the config file at path, applies defaults and validates it. A file named
@@ -130,7 +160,7 @@ func LoadConfig(path string) (Config, error) {
 	if cfg.NATSURL == "" {
 		cfg.NATSURL = DefaultNATSURL
 	}
-	if cfg.OutputFiles == nil {
+	if cfg.OutputFiles == nil && cfg.usesGlobalOutputFiles() {
 		cfg.OutputFiles = []string{DefaultOutputFile}
 		// Results used to go to legacyDefaultOutputFile by default. If it is there, something
 		// may still be reading it.
@@ -186,12 +216,24 @@ func LoadConfig(path string) (Config, error) {
 			errs = append(errs, fmt.Errorf("output_files template %q: %w", file, err))
 		}
 	}
-	errs = validateScheduledQueries(cfg.ScheduledQueries, errs)
+	format, err := ParseOutputFormat(string(cfg.OutputFormat))
+	if err != nil {
+		errs = append(errs, fmt.Errorf(`"output_format": %w`, err))
+	}
+	cfg.OutputFormat = format
+	errs = validateScheduledQueries(cfg.ScheduledQueries, cfg.OutputFormat, errs)
 	if len(cfg.InputSubjects) == 0 && len(cfg.InputFiles) == 0 && len(cfg.ScheduledQueries) == 0 {
 		errs = append(errs, errors.New(`no queries to run: set "input_subjects", "input_files" or "scheduled_queries"`))
 	}
-	if len(cfg.OutputSubjects) == 0 && len(cfg.OutputFiles) == 0 {
-		errs = append(errs, errors.New(`nowhere to send results: set "output_subjects" or "output_files"`))
+	if len(cfg.OutputSubjects) == 0 {
+		if len(cfg.OutputFiles) == 0 && cfg.usesGlobalOutputFiles() {
+			errs = append(errs, errors.New(`nowhere to send results: set "output_subjects" or "output_files"`))
+		}
+		for i, sq := range cfg.ScheduledQueries {
+			if sq.OutputFiles != nil && len(sq.OutputFiles) == 0 {
+				errs = append(errs, fmt.Errorf(`%s: nowhere to send results: set "output_subjects" or its "output_files"`, scheduledQueryLabel(i, sq)))
+			}
+		}
 	}
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, fmt.Errorf("invalid config %s: %w", path, err)
@@ -231,18 +273,16 @@ func yamlToJSON(data []byte) ([]byte, error) {
 	return json.Marshal(doc)
 }
 
-// validateScheduledQueries trims names and queries in place and checks that every scheduled
-// query has a query and a positive interval, and that names, where given, are unique.
-func validateScheduledQueries(queries []ScheduledQuery, errs []error) []error {
+// validateScheduledQueries trims names and queries in place, reads query files, and checks
+// that every scheduled query has a query and a positive interval, and that names, where
+// given, are unique. A query without an output format of its own gets defaultFormat.
+func validateScheduledQueries(queries []ScheduledQuery, defaultFormat OutputFormat, errs []error) []error {
 	names := make(map[string]bool, len(queries))
 	for i := range queries {
 		sq := &queries[i]
 		sq.Name = strings.TrimSpace(sq.Name)
 		sq.Query = strings.TrimSpace(sq.Query)
-		label := fmt.Sprintf("scheduled_queries[%d]", i)
-		if sq.Name != "" {
-			label = fmt.Sprintf("scheduled query %q", sq.Name)
-		}
+		label := scheduledQueryLabel(i, *sq)
 
 		if sq.Name != "" {
 			if names[sq.Name] {
@@ -250,14 +290,46 @@ func validateScheduledQueries(queries []ScheduledQuery, errs []error) []error {
 			}
 			names[sq.Name] = true
 		}
-		if sq.Query == "" {
-			errs = append(errs, fmt.Errorf("%s: \"query\" is required", label))
+		sq.QueryFile = strings.TrimSpace(sq.QueryFile)
+		switch {
+		case sq.QueryFile != "" && sq.Query != "":
+			errs = append(errs, fmt.Errorf(`%s: set "query" or "query_file", not both`, label))
+		case sq.QueryFile != "":
+			data, err := os.ReadFile(sq.QueryFile)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: read query_file: %w", label, err))
+			} else if sq.Query = strings.TrimSpace(string(data)); sq.Query == "" {
+				errs = append(errs, fmt.Errorf("%s: query_file %q is empty", label, sq.QueryFile))
+			}
+		case sq.Query == "":
+			errs = append(errs, fmt.Errorf(`%s: "query" or "query_file" is required`, label))
+		}
+		if sq.OutputFormat == "" {
+			sq.OutputFormat = defaultFormat
+		} else if format, err := ParseOutputFormat(string(sq.OutputFormat)); err != nil {
+			errs = append(errs, fmt.Errorf(`%s: "output_format": %w`, label, err))
+		} else {
+			sq.OutputFormat = format
 		}
 		if sq.Interval <= 0 {
 			errs = append(errs, fmt.Errorf("%s: \"interval\" must be a positive number of seconds", label))
 		}
+		sq.OutputFiles, errs = cleanPaths(label+" output_files", sq.OutputFiles, errs)
+		for _, file := range sq.OutputFiles {
+			if _, err := parseTemplate(file); err != nil {
+				errs = append(errs, fmt.Errorf("%s: output_files template %q: %w", label, file, err))
+			}
+		}
 	}
 	return errs
+}
+
+// scheduledQueryLabel names the i'th scheduled query in error messages.
+func scheduledQueryLabel(i int, sq ScheduledQuery) string {
+	if sq.Name != "" {
+		return fmt.Sprintf("scheduled query %q", sq.Name)
+	}
+	return fmt.Sprintf("scheduled_queries[%d]", i)
 }
 
 // cleanPaths trims and de-duplicates the input or output file templates in field,

@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -165,10 +166,10 @@ func TestLoadConfigScheduledQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []ScheduledQuery{
-		{Name: "os", Query: "SELECT name, version FROM os_version;", Interval: 60, Platforms: []string{"linux"}},
-		{Name: "uptime", Query: "SELECT * FROM uptime;", Interval: 5},
-		{Query: "SELECT * FROM time;", Interval: 10},
-		{Query: "SELECT * FROM time;", Interval: 10},
+		{Name: "os", Query: "SELECT name, version FROM os_version;", Interval: 60, Platforms: []string{"linux"}, OutputFormat: FormatRaw},
+		{Name: "uptime", Query: "SELECT * FROM uptime;", Interval: 5, OutputFormat: FormatRaw},
+		{Query: "SELECT * FROM time;", Interval: 10, OutputFormat: FormatRaw},
+		{Query: "SELECT * FROM time;", Interval: 10, OutputFormat: FormatRaw},
 	}
 	if !reflect.DeepEqual(cfg.ScheduledQueries, want) {
 		t.Errorf("ScheduledQueries = %+v, want %+v", cfg.ScheduledQueries, want)
@@ -177,9 +178,9 @@ func TestLoadConfigScheduledQueries(t *testing.T) {
 
 func TestLoadConfigScheduledQueryErrors(t *testing.T) {
 	for name, tc := range map[string]struct{ queries, wantErr string }{
-		"missing query, no name": {`[{"interval": 5}]`, `scheduled_queries[0]: "query" is required`},
+		"missing query, no name": {`[{"interval": 5}]`, `scheduled_queries[0]: "query" or "query_file" is required`},
 		"duplicate name":         {`[{"name": "a", "query": "SELECT 1;", "interval": 5}, {"name": "a", "query": "SELECT 2;", "interval": 5}]`, `"a": name is used more than once`},
-		"missing query":          {`[{"name": "a", "interval": 5}]`, `"query" is required`},
+		"missing query":          {`[{"name": "a", "interval": 5}]`, `"query" or "query_file" is required`},
 		"missing interval":       {`[{"name": "a", "query": "SELECT 1;"}]`, `"interval" must be a positive number of seconds`},
 		"string interval":        {`[{"name": "a", "query": "SELECT 1;", "interval": "60s"}]`, `cannot unmarshal string`},
 		"unknown field":          {`[{"name": "a", "query": "SELECT 1;", "interval": 5, "splay": 1}]`, `unknown field "splay"`},
@@ -283,7 +284,21 @@ scheduled_queries:
 }
 
 func TestLoadConfigExamples(t *testing.T) {
-	paths, err := filepath.Glob(filepath.Join("..", "examples", "config", "*", "*"))
+	// Paths in the examples, such as query files, are relative to the repository root.
+	t.Chdir("..")
+	var paths []string
+	err := filepath.WalkDir(filepath.Join("examples", "config"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".json", ".yaml", ".yml":
+			if !d.IsDir() {
+				paths = append(paths, path)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,5 +374,137 @@ func TestLoadConfigWarnsAboutLegacyDefaultOutputFile(t *testing.T) {
 	}
 	if len(cfg.Warnings) != 0 {
 		t.Errorf("Warnings = %q with output_files set, want none", cfg.Warnings)
+	}
+}
+
+func TestLoadConfigScheduledQueryOutputFiles(t *testing.T) {
+	// Every query has output files of its own, so no default output file is added.
+	cfg, err := LoadConfig(writeConfig(t, `{
+		"scheduled_queries": [
+			{"name": "a", "query": "SELECT 1;", "interval": 1, "output_files": [" a/{{ date }}.jsonl.gz ", "a/{{ date }}.jsonl.gz"]}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a/{{ date }}.jsonl.gz"}; !reflect.DeepEqual(cfg.ScheduledQueries[0].OutputFiles, want) {
+		t.Errorf("OutputFiles = %q, want %q", cfg.ScheduledQueries[0].OutputFiles, want)
+	}
+	if cfg.OutputFiles != nil {
+		t.Errorf("Config.OutputFiles = %q, want none", cfg.OutputFiles)
+	}
+
+	// A query without output files of its own uses the default.
+	cfg, err = LoadConfig(writeConfig(t, `{
+		"scheduled_queries": [
+			{"name": "a", "query": "SELECT 1;", "interval": 1, "output_files": ["a.jsonl.gz"]},
+			{"name": "b", "query": "SELECT 2;", "interval": 1}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{DefaultOutputFile}; !reflect.DeepEqual(cfg.OutputFiles, want) {
+		t.Errorf("Config.OutputFiles = %q, want %q", cfg.OutputFiles, want)
+	}
+	if cfg.ScheduledQueries[1].OutputFiles != nil {
+		t.Errorf("query b OutputFiles = %q, want none", cfg.ScheduledQueries[1].OutputFiles)
+	}
+
+	for name, tc := range map[string]struct{ body, wantErr string }{
+		"no files, no subjects": {
+			`{"scheduled_queries": [{"name": "a", "query": "SELECT 1;", "interval": 1, "output_files": []}]}`,
+			`scheduled query "a": nowhere to send results`,
+		},
+		"blank path": {
+			`{"scheduled_queries": [{"name": "a", "query": "SELECT 1;", "interval": 1, "output_files": [" "]}]}`,
+			`contains an empty path`,
+		},
+		"bad template": {
+			`{"scheduled_queries": [{"name": "a", "query": "SELECT 1;", "interval": 1, "output_files": ["{{ date"]}]}`,
+			`scheduled query "a": output_files template`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadConfig(writeConfig(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	// With output subjects, a query may write no files.
+	if _, err := LoadConfig(writeConfig(t, `{
+		"output_subjects": ["r"],
+		"scheduled_queries": [{"name": "a", "query": "SELECT 1;", "interval": 1, "output_files": []}]
+	}`)); err != nil {
+		t.Errorf("err = %v, want none", err)
+	}
+}
+
+func TestLoadConfigOutputFormat(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{
+		"output_format": " ECS ",
+		"scheduled_queries": [
+			{"name": "a", "query": "SELECT 1;", "interval": 1},
+			{"name": "b", "query": "SELECT 2;", "interval": 1, "output_format": "osquery-event"}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OutputFormat != FormatECS || cfg.ScheduledQueries[0].OutputFormat != FormatECS ||
+		cfg.ScheduledQueries[1].OutputFormat != FormatOsqueryEvent {
+		t.Errorf("formats = %q, %q, %q; want ecs, ecs, osquery-event",
+			cfg.OutputFormat, cfg.ScheduledQueries[0].OutputFormat, cfg.ScheduledQueries[1].OutputFormat)
+	}
+
+	cfg, err = LoadConfig(writeConfig(t, `{"input_subjects": ["q"], "output_subjects": ["r"]}`))
+	if err != nil || cfg.OutputFormat != FormatRaw {
+		t.Errorf("OutputFormat = %q, %v; want raw", cfg.OutputFormat, err)
+	}
+
+	for name, tc := range map[string]struct{ body, wantErr string }{
+		"top level": {`{"input_subjects": ["q"], "output_format": "xml"}`, `"output_format": unknown output format "xml"`},
+		"per query": {`{"scheduled_queries": [{"name": "a", "query": "SELECT 1;", "interval": 1, "output_format": "xml"}]}`, `scheduled query "a": "output_format"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadConfig(writeConfig(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadConfigQueryFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("q.sql", []byte("\n  SELECT pid FROM processes;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("empty.sql", []byte(" \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(writeConfig(t, `{"scheduled_queries": [{"name": "a", "query_file": " q.sql ", "interval": 1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sq := cfg.ScheduledQueries[0]; sq.Query != "SELECT pid FROM processes;" || sq.QueryFile != "q.sql" {
+		t.Errorf("Query, QueryFile = %q, %q", sq.Query, sq.QueryFile)
+	}
+
+	for name, tc := range map[string]struct{ query, wantErr string }{
+		"both":    {`"query": "SELECT 1;", "query_file": "q.sql"`, `set "query" or "query_file", not both`},
+		"missing": {`"query_file": "nope.sql"`, `read query_file`},
+		"empty":   {`"query_file": "empty.sql"`, `query_file "empty.sql" is empty`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := `{"scheduled_queries": [{"name": "a", "interval": 1, ` + tc.query + `}]}`
+			_, err := LoadConfig(writeConfig(t, body))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
 	}
 }

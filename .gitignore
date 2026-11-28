@@ -1,7 +1,10 @@
 bin/
 data/
+private/
 
 *.jsonl.gz
 
 TODO.md
 SCRATCH.md
+
+test.json

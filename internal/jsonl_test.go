@@ -98,7 +98,7 @@ func TestOutputPathTemplateErrors(t *testing.T) {
 	if _, err := NewOutputPathTemplate("data/{{ date", TemplateVars{}); err == nil {
 		t.Error("unterminated template parsed without error")
 	}
-	tpl, err := NewOutputPathTemplate("data/{{ ip_address }}/out.jsonl.gz", TemplateVars{Hostname: "h"})
+	tpl, err := NewOutputPathTemplate("data/{{ ip }}/out.jsonl.gz", TemplateVars{Hostname: "h"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,15 +16,16 @@ var testVars = TemplateVars{
 
 func TestRenderTemplate(t *testing.T) {
 	for tpl, want := range map[string]string{
-		"osquery-results":                                      "osquery-results",
-		"osquery-results.{{ platform }}":                       "osquery-results.linux",
-		"osquery-results.{{hostname}}":                         "osquery-results.lab-linux-1",
-		"osquery-results.{{ host_id }}":                        "osquery-results.cb59def8-f1e0-4659-90bf-f81dfce2e6c6",
-		"osquery-results.{{ ip_address }}":                     "osquery-results.192.168.82.22",
-		"osquery-results.{{ ip_address | replace('.', '-') }}": "osquery-results.192-168-82-22",
-		"osquery-results.{{ mac_address | replace(':', '') }}": "osquery-results.107c61215ce1",
-		"osquery-results.{{ hostname | upper }}":               "osquery-results.LAB-LINUX-1",
-		"osquery.{{ platform }}.{{ hostname }}.results":        "osquery.linux.lab-linux-1.results",
+		"osquery-results":                               "osquery-results",
+		"osquery-results.{{ platform }}":                "osquery-results.linux",
+		"osquery-results.{{ os_type }}":                 "osquery-results.linux",
+		"osquery-results.{{hostname}}":                  "osquery-results.lab-linux-1",
+		"osquery-results.{{ host_id }}":                 "osquery-results.cb59def8-f1e0-4659-90bf-f81dfce2e6c6",
+		"osquery-results.{{ ip }}":                      "osquery-results.192.168.82.22",
+		"osquery-results.{{ ip | replace('.', '-') }}":  "osquery-results.192-168-82-22",
+		"osquery-results.{{ mac | replace(':', '') }}":  "osquery-results.107c61215ce1",
+		"osquery-results.{{ hostname | upper }}":        "osquery-results.LAB-LINUX-1",
+		"osquery.{{ platform }}.{{ hostname }}.results": "osquery.linux.lab-linux-1.results",
 	} {
 		got, err := RenderTemplate(tpl, testVars)
 		if err != nil {
@@ -37,7 +38,7 @@ func TestRenderTemplate(t *testing.T) {
 
 func TestRenderSubjectErrors(t *testing.T) {
 	for tpl, wantErr := range map[string]string{
-		"osquery-results.{{ hostnme }}": `Unable to evaluate name "hostnme" (available variables: host_id, hostname, ip_address, mac_address, platform)`,
+		"osquery-results.{{ hostnme }}": `Unable to evaluate name "hostnme" (available variables: host_id, hostname, ip, mac, os_type, platform)`,
 		"osquery-results.{{ hostname ":  "",
 	} {
 		_, err := RenderTemplate(tpl, testVars)
@@ -47,7 +48,7 @@ func TestRenderSubjectErrors(t *testing.T) {
 	}
 
 	// Unknown values are undefined, not empty.
-	if _, err := RenderTemplate("r.{{ ip_address }}", TemplateVars{Platform: "linux"}); err == nil {
+	if _, err := RenderTemplate("r.{{ ip }}", TemplateVars{Platform: "linux"}); err == nil {
 		t.Error("rendering an unknown ip_address succeeded, want an error")
 	}
 }
@@ -61,7 +62,7 @@ func TestRenderSubjectCannotReadFiles(t *testing.T) {
 func TestResolveSubjects(t *testing.T) {
 	cfg := Config{
 		InputSubjects:  []string{"osquery-queries", "osquery-queries.{{ hostname }}", "osquery-queries.{{ platform }}.>"},
-		OutputSubjects: []string{"osquery-results.{{ platform }}", "osquery-results.{{ ip_address | replace('.', '-') }}", "osquery-results.linux"},
+		OutputSubjects: []string{"osquery-results.{{ platform }}", "osquery-results.{{ ip | replace('.', '-') }}", "osquery-results.linux"},
 	}
 	got, err := ResolveSubjects(cfg, testVars)
 	if err != nil {
